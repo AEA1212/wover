@@ -1,7 +1,7 @@
 'use strict';
 
 /* Point at a word and hold a key, press a key twice or press a shortcut to look it up.
-   Saved words are highlighted on the page, stronger for words you know less. */
+   Saved words and their forms are highlighted on the page, stronger for words you know less. */
 (() => {
   // Tiny frames are usually ads or widgets.
   if (window !== window.top && (window.innerWidth < 200 || window.innerHeight < 80)) return;
@@ -14,15 +14,15 @@
   const MODIFIERS = { Control: 'ctrlKey', Alt: 'altKey', Shift: 'shiftKey' };
 
   let settings = Wover.normalizeSettings(null);
-  let levels = new Map(); // lowercased saved word -> { language: memory level }
+  let index = Wover.newIndex(); // saved words and their forms, lowercased: { words, forms }
   let enabled = false;
 
   /* ---------- state from storage ---------- */
 
   Promise.all([Wover.getSettings(), browser.runtime.sendMessage({ type: 'index' })])
-    .then(([stored, index]) => {
+    .then(([stored, saved]) => {
       settings = stored;
-      levels = new Map(Object.entries(index || {}));
+      index = Wover.newIndex(saved);
       apply();
     })
     .catch(() => {});
@@ -35,9 +35,12 @@
         settings = Wover.normalizeSettings(newValue);
         changed = true;
       } else if (key.startsWith('w:')) {
-        if (newValue) setLevel(newValue, Wover.levelOf(newValue));
+        if (newValue) {
+          if (oldValue) Wover.unindexWord(index, oldValue, true); // its forms may have changed
+          Wover.indexWord(index, newValue);
+        }
         // Removing a key a word was moved away from must not forget the word.
-        else if (oldValue && key === Wover.keyOfEntry(oldValue)) setLevel(oldValue, null);
+        else if (oldValue && key === Wover.keyOfEntry(oldValue)) Wover.unindexWord(index, oldValue);
         changed = true;
       }
     }
@@ -46,15 +49,6 @@
       popup.refresh();
     }
   });
-
-  function setLevel(entry, level) {
-    const word = String(entry.word || '').toLowerCase();
-    const langs = { ...(levels.get(word) || {}) };
-    if (level === null) delete langs[Wover.normLang(entry.lang)];
-    else langs[Wover.normLang(entry.lang)] = level;
-    if (Object.keys(langs).length) levels.set(word, langs);
-    else levels.delete(word);
-  }
 
   // Language of the text inside an element, from the nearest lang attribute ('' if the page doesn't say).
   let langMemo = new WeakMap();
@@ -374,8 +368,12 @@
       }
       const lang = Wover.normLang(res.lang);
       const listName = Wover.langName(lang);
-      const level = (levels.get(res.word.toLowerCase()) || {})[lang];
+      const level = (index.words.get(res.word.toLowerCase()) || {})[lang];
       const saved = level !== undefined;
+      // Not saved itself, but a form of a saved word (went, when go is saved) or related to one
+      // (happiness, when happy is saved).
+      const family = saved ? null
+        : [res.query, res.word].map((w) => (index.forms.get(w.toLowerCase()) || {})[lang]).find(Boolean);
       const tr = res.translation;
       const again = (text, lang) => lookUp(text, anchor, context, { pageLang: where.pageLang, lang });
 
@@ -395,9 +393,14 @@
       }
       if (res.inflection) {
         body.append(h('p', { class: 'muted small' }, `${res.query} → ${res.inflection}`));
-      } else if (res.lemma) {
+      } else if (res.lemma && !(family && family.word.toLowerCase() === res.lemma.toLowerCase())) {
         body.append(h('p', { class: 'muted small' }, 'Also a form of ',
           h('button', { class: 'link', type: 'button', onclick: () => again(res.lemma, lang) }, res.lemma)));
+      }
+      if (family) {
+        body.append(h('p', { class: 'muted small' }, family.related ? 'Related to ' : 'A form of ',
+          h('button', { class: 'link', type: 'button', onclick: () => again(family.word, lang) }, family.word),
+          `, in your ${listName} words`));
       }
 
       if (tr && tr.text) {
@@ -457,6 +460,7 @@
       const existing = (await browser.storage.local.get(key))[key];
       if (existing) return;
       await browser.storage.local.set({ [key]: entry });
+      browser.runtime.sendMessage({ type: 'upgrade-words', keys: [key] }).catch(() => {});
     }
 
     async function remove() {
@@ -569,10 +573,10 @@
 
     function rebuild() {
       stop();
-      if (!enabled || !settings.highlight || !levels.size || !document.body) return;
+      if (!enabled || !settings.highlight || !index.words.size || !document.body) return;
       sets = NAMES.map(() => new Highlight());
       NAMES.forEach((name, i) => CSS.highlights.set(name, sets[i]));
-      phrases = [...levels.keys()].filter((w) => w.includes(' '));
+      phrases = [...index.words.keys(), ...index.forms.keys()].filter((w) => w.includes(' '));
       active = true;
       scan(document.body);
       observer = new MutationObserver(onMutations);
@@ -633,7 +637,7 @@
         const lower = text.toLowerCase();
         for (const phrase of phrases) {
           for (let i = lower.indexOf(phrase); i !== -1; i = lower.indexOf(phrase, i + phrase.length)) {
-            const level = visible(pick(levels.get(phrase), lang, false));
+            const level = visible(savedLevel(phrase, lang));
             if (level !== null && boundary(lower, i - 1) && boundary(lower, i + phrase.length)) {
               items.push(add(node, i, i + phrase.length, level));
             }
@@ -667,10 +671,11 @@
       const lower = token.toLowerCase();
       const id = `${lang}|${lower}`;
       if (memo.has(id)) return memo.get(id);
-      let level = pick(levels.get(lower), lang, false);
+      let level = savedLevel(lower, lang);
+      // Words whose forms aren't known yet: guess English ones (cats → cat).
       if (level === null && lower.length > 3) {
         for (const v of Wover.variants(lower).slice(1)) {
-          level = pick(levels.get(v), lang, true);
+          level = pick(index.words.get(v), lang, true);
           if (level !== null) break;
         }
       }
@@ -692,6 +697,14 @@
       if (lang && settings.matchPageLang) return null;
       const all = Object.values(langs);
       return all.length ? Math.min(...all) : null;
+    }
+
+    // A saved word, or a form of one (gegangen for gehen).
+    function savedLevel(spelling, lang) {
+      const level = pick(index.words.get(spelling), lang, false);
+      if (level !== null) return level;
+      const forms = index.forms.get(spelling);
+      return forms ? pick(Object.fromEntries(Object.entries(forms).map(([l, f]) => [l, f.level])), lang, false) : null;
     }
 
     const visible = (level) => (level === null || !settings.highlightLevels[level] ? null : level);

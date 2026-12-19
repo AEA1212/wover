@@ -25,6 +25,7 @@
 - ➕ Save words with one click, together with the sentence you found them in
 - 🖍️ Saved words are highlighted on every page, more strongly the less you know them
 - 🔊 Pick the accent you hear for each language, like British English, Austrian German or Brazilian Portuguese
+- 🔤 Knows every form of your words: after you save *run*, *ran* and *running* are highlighted too, as are *ging* and *gegangen* after *gehen*, in every language Wiktionary covers. Related words count too: save *happy* and *happiness*, *unhappy* and *happily* light up. Each word's forms are under **Forms** in your list
 - 🧠 Review them with spaced-repetition flashcards, and have the review open when Firefox starts or after the days and hours you choose
 - 🌍 Keep a separate list for each language
 - 🎨 Pick a colour scheme and a light, dark or system theme
@@ -66,4 +67,4 @@
 
 ## 🔒 Privacy
 
-Your words and settings are stored only in Firefox. When you look a word up, only that word (or a sentence you ask to translate) is sent to Wiktionary and to a translation service (Google Translate or MyMemory).
+Your words and settings are stored only in Firefox. When you look a word up, only that word (or a sentence you ask to translate) is sent to Wiktionary and to a translation service (Google Translate or MyMemory). When you save a word (or update your saved words), only that word is sent to [kaikki.org](https://kaikki.org), which publishes Wiktionary's data, to find its other forms.
