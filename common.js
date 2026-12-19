@@ -240,13 +240,84 @@ globalThis.Wover = (() => {
       .slice(0, 80);
   }
 
+  // family: the word's other forms, { lemmas, groups: [{ pos, of, forms: [[form, tags]] }],
+  // related: [{ word, forms: [[form, tags]] }] }, null until looked up. related: words of the same
+  // family (happiness, unhappy, happily for happy) with their forms.
+  // upgrades: the version of each of UPGRADES the word has.
   function newEntry(fields, now = Date.now()) {
     return {
       word: '', lang: 'en', phonetic: '', audio: '', translation: '', trLang: '', alternatives: [],
-      meanings: [], context: null, note: '', source: '',
+      meanings: [], context: null, note: '', source: '', family: null, upgrades: {},
       addedAt: now, due: now, interval: 0, ease: 2.5, reps: 0, lapses: 0, reviews: 0, lastReviewed: 0,
       ...fields,
     };
+  }
+
+  // What Wover adds to saved words after saving them. A word saved before an upgrade existed (or
+  // before a newer version of it) gets it when the background page updates the word list.
+  const UPGRADES = [
+    { id: 'family', version: 2, name: 'word forms and related words', example: 'ran and running for run, ging and gegangen for gehen, happiness and unhappy for happy' },
+  ];
+  const outdatedUpgrades = (entry) => UPGRADES.filter((u) => ((entry.upgrades || {})[u.id] || 0) < u.version);
+
+  // The other spellings of a saved word, lowercased: its base words and every form in its family
+  // (went → go, goes, going, gone).
+  // related: only the spellings of related words (happiness, happier… for happy); false: the others.
+  function familyForms(entry, related) {
+    const family = entry && entry.family;
+    if (!family) return [];
+    const out = new Set();
+    if (related !== true) {
+      for (const w of family.lemmas || []) out.add(w.toLowerCase());
+      for (const group of family.groups || []) {
+        for (const [form] of group.forms || []) out.add(form.toLowerCase());
+      }
+    }
+    if (related !== false) {
+      for (const r of family.related || []) {
+        out.add(String(r.word || '').toLowerCase());
+        for (const [form] of r.forms || []) out.add(form.toLowerCase());
+      }
+    }
+    out.delete(String(entry.word || '').toLowerCase());
+    out.delete('');
+    return [...out];
+  }
+
+  // Saved words as found in text, kept by the background page and each content script.
+  // words: saved word -> { language: memory level }; forms: another form of a saved word, or a
+  // word related to one -> { language: { word, level, related } }. Spellings are lowercased. `saved`: maps as [key, value] lists.
+  const newIndex = (saved) => ({ words: new Map(saved && saved.words), forms: new Map(saved && saved.forms) });
+
+  function indexWord(index, entry) {
+    const lang = normLang(entry.lang);
+    const level = levelOf(entry);
+    const word = String(entry.word || '').toLowerCase();
+    index.words.set(word, { ...index.words.get(word), [lang]: level });
+    // A form of the word wins over a related word with the same spelling.
+    const own = new Set(familyForms(entry, false));
+    for (const form of familyForms(entry)) {
+      const prev = (index.forms.get(form) || {})[lang];
+      if (prev && !prev.related && !own.has(form)) continue;
+      index.forms.set(form, { ...index.forms.get(form), [lang]: own.has(form) ? { word: entry.word, level } : { word: entry.word, level, related: true } });
+    }
+  }
+
+  // formsOnly: keep the word itself; its entry changed and is indexed again.
+  function unindexWord(index, entry, formsOnly = false) {
+    const lang = normLang(entry.lang);
+    const word = String(entry.word || '').toLowerCase();
+    const drop = (map, key, isMine) => {
+      const langs = map.get(key);
+      if (!langs || !isMine(langs[lang])) return;
+      const rest = { ...langs };
+      delete rest[lang];
+      if (Object.keys(rest).length) map.set(key, rest);
+      else map.delete(key);
+    };
+    if (!formsOnly) drop(index.words, word, (level) => level !== undefined);
+    // Another saved word may have claimed the same form since.
+    for (const form of familyForms(entry)) drop(index.forms, form, (f) => !!f && f.word.toLowerCase() === word);
   }
 
   // A saved word built from a background lookup result.
@@ -415,7 +486,7 @@ globalThis.Wover = (() => {
     MINUTE, DAY, LEVELS, DEFAULT_SETTINGS, MODIFIER_KEYS, MAX_REVIEW_HOURS, ACCENTS, parseShortcut,
     LANGUAGES, SCHEMES, schemeColors, normalizeSettings, rgba,
     baseLang, normLang, langName, keyOf, keyOfEntry, languageName, cleanText, newEntry, entryFromLookup,
-    levelOf, schedule, formatDuration,
+    UPGRADES, outdatedUpgrades, familyForms, newIndex, indexWord, unindexWord, levelOf, schedule, formatDuration,
     variants, dayKey, siteDisabled, getSettings, getAllWords, h, icon,
   };
 })();

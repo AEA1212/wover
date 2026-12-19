@@ -454,6 +454,32 @@ select.attention { border-color: var(--l1); box-shadow: 0 0 0 3px var(--hl1); }
 .row-ctx a { color: var(--muted); }
 .row-note { font-size: 14px; white-space: pre-wrap; }
 .row-actions { display: flex; gap: 2px; flex: none; }
+.forms-btn {
+  padding: 1px 9px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--ink-2);
+  font: inherit;
+  font-size: 12px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.forms-btn:hover { background: var(--hover); color: var(--ink); }
+.forms-btn[aria-expanded="true"] { background: var(--surface-2); color: var(--ink); }
+.row-forms {
+  display: grid;
+  gap: 6px;
+  margin-top: 6px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--surface-2);
+  font-size: 14px;
+}
+.row-forms p { margin: 0; }
+.row-forms .pos, .card-forms .pos { display: inline; margin-right: 8px; }
+.form[title]:hover { cursor: help; text-decoration: underline dotted; text-underline-offset: 3px; }
+.card-forms { max-width: 560px; margin: 12px auto 0; color: var(--ink-2); font-size: 14px; }
 .empty-row { padding: 28px; text-align: center; color: var(--ink-2); }
 .more { margin: 16px auto 0; display: flex; }
 .edit { flex: 1; display: grid; gap: 10px; }
@@ -604,6 +630,7 @@ select.attention { border-color: var(--l1); box-shadow: 0 0 0 3px var(--hl1); }
 .tr-status { margin: -4px 0 14px; display: grid; gap: 8px; font-size: 14px; }
 .tr-status .meter { height: 6px; }
 .job { display: grid; gap: 6px; }
+.job.grow { flex: 1; }
 .job-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
 .link-btn {
   padding: 0;

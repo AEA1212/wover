@@ -17,6 +17,9 @@ const state = {
   filter: { q: '', level: 'all', sort: 'recent', limit: 60 },
   session: null, // { queue, index, revealed, reviewed, again, practice, direction }
   editing: null, // key of the word being edited
+  openForms: new Set(), // keys of words whose forms are on show
+  upgrade: null,  // progress of the background page's word update (background.js, publishUpgrade)
+  upgradeHidden: false, // "Not now" on the update banner, until the next visit
   pendingImport: null,
   list: readList(), // the word list on show: a language code, or 'all'
   addLang: null,    // language picked in the "add a word" form
@@ -62,12 +65,25 @@ async function load() {
   state.settings = Wover.normalizeSettings(all.settings);
   state.stats = all.stats && all.stats.days ? all.stats : { days: {} };
   state.meta = all.meta || {};
+  state.upgrade = all.upgrade || null;
   state.words = new Map(Object.keys(all).filter((k) => k.startsWith('w:')).map((k) => [k, all[k]]));
 }
 
 let renderTimer = 0;
 function onStorageChanged(changes, area) {
   if (area !== 'local') return;
+  if (changes.upgrade) {
+    const { oldValue, newValue } = changes.upgrade;
+    state.upgrade = newValue || null;
+    if (oldValue && oldValue.running && newValue && !newValue.running && newValue.all && newValue.updated) {
+      toast(`Updated ${plural(newValue.updated, 'word')}.`);
+    }
+    // Progress alone only changes the banner.
+    if (Object.keys(changes).length === 1) {
+      renderBanners();
+      return;
+    }
+  }
   for (const [key, { newValue }] of Object.entries(changes)) {
     if (key.startsWith('w:')) {
       if (newValue) state.words.set(key, newValue);
@@ -233,9 +249,10 @@ function ago(ts) {
   return days <= 0 ? 'today' : days === 1 ? 'yesterday' : `${days} days ago`;
 }
 
-// The sentence with the saved word (or its inflected form) marked or blanked out.
-function markWord(sentence, word, level, blank = false) {
-  const target = word.toLowerCase();
+// The sentence with the saved word (or one of its forms) marked or blanked out.
+function markWord(sentence, entry, level, blank = false) {
+  const target = entry.word.toLowerCase();
+  const forms = new Set(Wover.familyForms(entry));
   const out = [];
   let last = 0;
   const wrap = (text) => (blank
@@ -250,7 +267,7 @@ function markWord(sentence, word, level, blank = false) {
   } else {
     for (const m of sentence.matchAll(/[\p{L}\p{M}]+(?:['’-][\p{L}\p{M}]+)*/gu)) {
       const lower = m[0].toLowerCase();
-      if (lower !== target && !Wover.variants(lower).includes(target)) continue;
+      if (lower !== target && !forms.has(lower) && !Wover.variants(lower).includes(target)) continue;
       out.push(sentence.slice(last, m.index), wrap(m[0]));
       last = m.index + m[0].length;
     }
@@ -282,7 +299,7 @@ let toastTimer = 0;
 function toast(message, undo) {
   const el = $('#toast');
   el.replaceChildren(h('span', {}, message),
-    undo ? h('button', { class: 'btn ghost', type: 'button', onclick: () => { el.hidden = true; undo(); } }, 'Undo') : null);
+    ...(undo ? [h('button', { class: 'btn ghost', type: 'button', onclick: () => { el.hidden = true; undo(); } }, 'Undo')] : []));
   el.hidden = false;
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => { el.hidden = true; }, 6000);
@@ -311,12 +328,49 @@ async function renderBanners() {
     items.push(banner('All the ways to look up words are turned off, so pointing at words does nothing.',
       state.tab === 'settings' ? null : h('a', { class: 'btn', href: '#settings' }, 'Settings')));
   }
+  const update = upgradeBanner();
+  if (update) items.push(update);
   const last = state.meta.lastBackupAt || 0;
   if (state.words.size >= 10 && Date.now() - last > 14 * Wover.DAY) {
     items.push(banner(last ? `Your last backup was ${ago(last)}.` : 'You haven’t backed up your words yet.',
       h('button', { class: 'btn', type: 'button', onclick: exportJSON }, 'Download backup')));
   }
   $('#banners').replaceChildren(...items);
+}
+
+// Whether the background page is updating words. Progress is published every few seconds at
+// most; older means Firefox stopped the update (it carries on when the background page restarts).
+function upgradeRunning() {
+  const up = state.upgrade;
+  return !!up && up.running && Date.now() - (up.at || 0) < 30000;
+}
+
+// Saved words missing something Wover now adds to words (Wover.UPGRADES), and the update that
+// adds it, run by the background page. An update of words just saved runs without a banner.
+function upgradeBanner() {
+  const up = state.upgrade;
+  const running = upgradeRunning();
+  if (running && up.all) {
+    return h('div', { class: 'banner' }, h('div', { class: 'job grow' },
+      h('div', { class: 'job-row' },
+        h('span', {}, `Updating your words: ${up.done} of ${up.total}`),
+        h('button', { class: 'btn ghost', type: 'button', onclick: () => browser.runtime.sendMessage({ type: 'stop-upgrade' }) }, 'Stop')),
+      h('div', { class: 'meter', role: 'progressbar', 'aria-label': 'Update progress', 'aria-valuemin': '0', 'aria-valuemax': String(up.total), 'aria-valuenow': String(up.done) },
+        h('span', { style: `width: ${up.total ? (up.done / up.total) * 100 : 0}%` }))));
+  }
+  if (running || state.upgradeHidden) return null;
+  const outdated = [...state.words.values()].map(Wover.outdatedUpgrades).filter((list) => list.length);
+  if (!outdated.length) return null;
+  const missing = Wover.UPGRADES.filter((u) => outdated.some((list) => list.includes(u)));
+  const n = outdated.length;
+  const failed = up && up.all && !up.running && up.failed
+    ? ` Last time, ${plural(up.failed, 'word')} couldn’t be updated: ${up.error}` : '';
+  return h('div', { class: 'banner' },
+    h('p', {}, `New: Wover adds ${missing.map((u) => u.name).join(' and ')} to your words (${missing[0].example}) and highlights them on pages. `,
+      `${plural(n, 'saved word')} ${n === 1 ? 'doesn’t' : 'don’t'} have them yet.${failed}`),
+    h('div', { class: 'row' },
+      h('button', { class: 'btn primary', type: 'button', onclick: () => upgradeWords(null) }, n === 1 ? 'Update it' : `Update ${n} words`),
+      h('button', { class: 'btn ghost', type: 'button', onclick: () => { state.upgradeHidden = true; renderBanners(); } }, 'Not now')));
 }
 
 async function requestAccess() {
@@ -475,7 +529,7 @@ function cardView(entry, s) {
   const parts = [progress, front];
   if (s.revealed) {
     parts.push(h('div', { class: 'face answer' },
-      ...(dir === 'word' ? meaningFace(entry, level, false) : wordFace(entry, level))));
+      ...(dir === 'word' ? meaningFace(entry, level, false) : wordFace(entry, level)), formsLine(entry)));
   }
   parts.push(rateButtons(entry, s));
   return parts;
@@ -486,12 +540,12 @@ function wordFace(entry, level) {
     h('div', { class: 'prompt', lang: entry.lang }, entry.word),
     h('div', { class: 'say' }, entry.phonetic ? h('span', { class: 'ipa' }, entry.phonetic) : null, speakerButton(entry)),
     entry.context && entry.context.sentence
-      ? h('blockquote', { class: 'context' }, markWord(entry.context.sentence, entry.word, level)) : null,
+      ? h('blockquote', { class: 'context' }, markWord(entry.context.sentence, entry, level)) : null,
   ];
 }
 
 function meaningFace(entry, level, asPrompt) {
-  const hide = (text) => (asPrompt ? markWord(text, entry.word, level, true) : text);
+  const hide = (text) => (asPrompt ? markWord(text, entry, level, true) : text);
   const out = [];
   if (entry.translation) {
     out.push(h('div', { class: asPrompt ? 'prompt translation' : 'translation', dir: 'auto', lang: entry.trLang || state.settings.targetLang }, entry.translation, trNote(entry)));
@@ -506,7 +560,7 @@ function meaningFace(entry, level, asPrompt) {
       h('ol', {}, m.defs.map((d) => h('li', {}, hide(d.text), d.example ? h('span', { class: 'example' }, '“', hide(d.example), '”') : null)))))));
   }
   if (asPrompt && entry.context && entry.context.sentence) {
-    out.push(h('blockquote', { class: 'context' }, markWord(entry.context.sentence, entry.word, level, true)));
+    out.push(h('blockquote', { class: 'context' }, markWord(entry.context.sentence, entry, level, true)));
   }
   if (entry.note) out.push(h('div', { class: 'note' }, entry.note));
   if (!asPrompt && entry.context && safeUrl(entry.context.url)) {
@@ -514,6 +568,16 @@ function meaningFace(entry, level, asPrompt) {
       h('a', { href: entry.context.url, target: '_blank', rel: 'noopener noreferrer' }, entry.context.title || hostOf(entry.context.url))));
   }
   return out;
+}
+
+// A few of the word's forms on the back of its card, so irregular ones are learned too.
+function formsLine(entry) {
+  const family = entry.family;
+  const group = family && family.groups[0];
+  if (!group && !(family && family.lemmas.length)) return null;
+  return h('div', { class: 'card-forms', lang: entry.lang },
+    family.lemmas.length ? [h('span', { class: 'pos' }, 'form of'), family.lemmas.join(', '), group ? ' · ' : ''] : h('span', { class: 'pos' }, 'forms'),
+    group ? group.forms.slice(0, 6).map(([form]) => form).join(' · ') : null);
 }
 
 function rateButtons(entry, s) {
@@ -662,7 +726,7 @@ const SORTERS = {
 };
 
 function searchText(w) {
-  return [w.word, w.translation, w.note, ...(w.alternatives || []), w.context && w.context.sentence]
+  return [w.word, w.translation, w.note, ...(w.alternatives || []), ...Wover.familyForms(w), w.context && w.context.sentence]
     .filter(Boolean).join(' ').toLowerCase();
 }
 
@@ -720,6 +784,12 @@ function wordRow(key, w, showLanguage) {
   const now = Date.now();
   const def = firstDef(w);
   const ctx = w.context && w.context.sentence ? w.context : null;
+  const forms = Wover.familyForms(w);
+  const open = state.openForms.has(key);
+  // Words looked up without finding other forms get no button.
+  const formsButton = forms.length || !w.family ? h('button', {
+    class: 'forms-btn', type: 'button', 'aria-expanded': String(open), onclick: () => toggleForms(key),
+  }, forms.length ? plural(forms.length, 'form') : 'Forms') : null;
   return h('li', { class: 'word-row', 'data-key': key },
     h('div', { class: 'row-main' },
       h('div', { class: 'row-head' },
@@ -728,19 +798,58 @@ function wordRow(key, w, showLanguage) {
         speakerButton(w),
         chip(level),
         showLanguage ? h('span', { class: 'chip' }, Wover.langName(langOfEntry(w))) : null,
+        formsButton,
         h('span', { class: 'due' }, isDue(w, now) ? 'due now' : `due in ${Wover.formatDuration(w.due - now)}`)),
       w.translation ? h('div', { class: 'row-tr', dir: 'auto' }, w.translation,
         w.alternatives && w.alternatives.length ? h('span', { class: 'alts' }, ` · ${w.alternatives.slice(0, 3).join(' · ')}`) : null,
         trNote(w)) : null,
       def ? h('div', { class: 'row-def' }, def.pos ? h('span', { class: 'pos' }, def.pos) : null, def.text) : null,
-      ctx ? h('div', { class: 'row-ctx' }, '“', markWord(ctx.sentence, w.word, level), '”',
+      ctx ? h('div', { class: 'row-ctx' }, '“', markWord(ctx.sentence, w, level), '”',
         safeUrl(ctx.url) ? [' · ', h('a', { href: ctx.url, target: '_blank', rel: 'noopener noreferrer' }, ctx.title || hostOf(ctx.url))] : null) : null,
-      w.note ? h('div', { class: 'row-note' }, w.note) : null),
+      w.note ? h('div', { class: 'row-note' }, w.note) : null,
+      open ? formsPanel(key, w) : null),
     h('div', { class: 'row-actions' },
       iconButton('edit', `Edit ${w.word}`, () => editWord(key)),
       level < 4 ? iconButton('check', `Mark ${w.word} as mastered`, () => markMastered(key)) : null,
       w.reviews ? iconButton('reset', `Reset progress for ${w.word}`, () => resetWord(key)) : null,
       iconButton('trash', `Delete ${w.word}`, () => deleteWord(key))));
+}
+
+function toggleForms(key) {
+  if (!state.openForms.delete(key)) state.openForms.add(key);
+  const old = [...document.querySelectorAll('#word-list .word-row')].find((li) => li.dataset.key === key);
+  const w = state.words.get(key);
+  if (!old || !w) return;
+  const row = wordRow(key, w, showLanguages());
+  old.replaceWith(row);
+  row.querySelector('.forms-btn').focus();
+}
+
+// The word's family: the words it's a form of, and its forms by part of speech. Each form's
+// grammar shows on hover.
+function formsPanel(key, w) {
+  const family = w.family;
+  if (!family) {
+    const running = upgradeRunning();
+    return h('div', { class: 'row-forms' }, h('p', { class: 'sub' },
+      running ? 'Looking up its forms…' : 'Wover hasn’t looked up the forms of this word yet. ',
+      running ? null : h('button', { class: 'link-btn', type: 'button', onclick: () => upgradeWords([key]) }, 'Look them up')));
+  }
+  return h('div', { class: 'row-forms' },
+    family.lemmas.length ? h('p', {}, h('span', { class: 'pos' }, 'form of'), h('span', { lang: w.lang }, family.lemmas.join(', '))) : null,
+    family.groups.map((g) => h('p', {},
+      h('span', { class: 'pos' }, g.of ? `${g.pos} · ${g.of}` : g.pos),
+      g.forms.map(([form, tags], i) => [i ? ' · ' : '', h('span', { class: 'form', lang: w.lang, title: tags || null }, form)]))),
+    (family.related || []).length ? h('p', {},
+      h('span', { class: 'pos' }, 'related'),
+      family.related.map((r, i) => [i ? ' · ' : '', h('span', {
+        class: 'form', lang: w.lang, title: r.forms.length ? r.forms.map(([f]) => f).join(', ') : null,
+      }, r.word)])) : null,
+    h('p', { class: 'sub small' }, 'From Wiktionary, through kaikki.org. Wover highlights these words and their forms on web pages too.'));
+}
+
+function upgradeWords(keys) {
+  browser.runtime.sendMessage({ type: 'upgrade-words', keys }).catch(() => {});
 }
 
 function editWord(key) {
@@ -765,9 +874,11 @@ function editWord(key) {
       if (target === key) {
         await browser.storage.local.set({ [key]: next });
       } else {
-        // Moving the word to another language's list.
+        // Moving the word to another language's list, where its forms are different ones.
+        Object.assign(next, { family: null, upgrades: {} });
         await browser.storage.local.set({ [target]: mergeEntry(state.words.get(target), next) });
         await browser.storage.local.remove(key);
+        upgradeWords([target]);
         toast(`Moved “${next.word}” to your ${Wover.langName(next.lang)} words.`);
       }
     }
@@ -846,6 +957,7 @@ async function addWord(e) {
     return;
   }
   await browser.storage.local.set({ [key]: entry });
+  upgradeWords([key]);
   input.value = '';
   const found = res.meanings.length || (res.translation && res.translation.text);
   status.textContent = found ? `Added “${entry.word}” to your ${listName}.`
@@ -1410,6 +1522,7 @@ function sanitizeEntry(raw, trDefault = '') {
   const context = c && typeof c === 'object' && typeof c.sentence === 'string'
     ? { sentence: str(c.sentence, 400), url: safeUrl(c.url) ? c.url.slice(0, 2000) : '', title: str(c.title, 200) } : null;
   const addedAt = num(raw.addedAt, Date.now());
+  const family = sanitizeFamily(raw.family);
   return Wover.newEntry({
     word,
     lang: Wover.normLang(str(raw.lang, 12)) || 'en',
@@ -1422,6 +1535,8 @@ function sanitizeEntry(raw, trDefault = '') {
     context,
     note: str(raw.note, 1000),
     source: str(raw.source, 40),
+    family,
+    upgrades: family && raw.upgrades ? { family: num(raw.upgrades.family) } : {},
     due: num(raw.due, addedAt),
     interval: Math.max(0, num(raw.interval)),
     ease: Math.min(5, Math.max(1.3, num(raw.ease, 2.5))),
@@ -1430,6 +1545,24 @@ function sanitizeEntry(raw, trDefault = '') {
     reviews: Math.max(0, num(raw.reviews)),
     lastReviewed: num(raw.lastReviewed),
   }, addedAt);
+}
+
+function sanitizeFamily(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const str = (v, n) => (typeof v === 'string' ? v.slice(0, n) : '');
+  const list = (v, n) => (Array.isArray(v) ? v.slice(0, n) : []);
+  return {
+    lemmas: list(raw.lemmas, 2).map((w) => str(w, 60)).filter(Boolean),
+    groups: list(raw.groups, 8).filter((g) => g && typeof g === 'object').map((g) => ({
+      pos: str(g.pos, 40),
+      of: str(g.of, 60),
+      forms: list(g.forms, 100).filter((f) => Array.isArray(f) && str(f[0], 60)).map((f) => [str(f[0], 60), str(f[1], 80)]),
+    })).filter((g) => g.forms.length),
+    related: list(raw.related, 12).filter((r) => r && typeof r === 'object' && str(r.word, 60)).map((r) => ({
+      word: str(r.word, 60),
+      forms: list(r.forms, 30).filter((f) => Array.isArray(f) && str(f[0], 60)).map((f) => [str(f[0], 60), str(f[1], 80)]),
+    })),
+  };
 }
 
 function sanitizeSettings(raw) {
@@ -1471,6 +1604,8 @@ function mergeEntry(current, incoming) {
     note: winner.note || other.note,
     context: winner.context || other.context,
     meanings: winner.meanings && winner.meanings.length ? winner.meanings : other.meanings,
+    family: winner.family || other.family,
+    upgrades: winner.family ? winner.upgrades : other.upgrades,
     addedAt: Math.min(winner.addedAt || Date.now(), other.addedAt || Date.now()),
   };
 }
